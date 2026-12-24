@@ -1,6 +1,3 @@
-**Bölüm 1/3**
-
-```objective-c
 // KBM 2.0 - iBuilder direct engine input
 // Physical keyboard/mouse -> dm_pad_set
 
