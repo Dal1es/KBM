@@ -329,12 +329,23 @@ __attribute__((constructor)) static void start(void) {
         mkFinger = (FingerFn)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
         setInt = (SetIntFn)dlsym(io, "IOHIDEventSetIntegerValue");
         appendEv = (AppendFn)dlsym(io, "IOHIDEventAppendEvent");
-        if (!mkHand || !mkFinger || !setInt || !appendEv) return;
+        BOOL ok = mkHand && mkFinger && setInt && appendEv;
+        // tani: eklenti yuklendiyse 3 sn sonra uyari goster
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            UIViewController *top = gameWindow().rootViewController;
+            while (top.presentedViewController) top = top.presentedViewController;
+            UIAlertController *a = [UIAlertController alertControllerWithTitle:@"KBM yuklendi"
+                message:ok ? @"Eklenti calisiyor." : @"Dokunus fonksiyonlari bulunamadi."
+                preferredStyle:UIAlertControllerStyleAlert];
+            [a addAction:[UIAlertAction actionWithTitle:@"Tamam" style:UIAlertActionStyleDefault handler:nil]];
+            [top presentViewController:a animated:YES completion:nil];
+        });
+        if (!ok) return;
 
         fingers = [NSMutableDictionary dictionary];
         load();
         overlay = [[Overlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        overlay.menu = [overlay button:@"KBM" frame:CGRectMake(60, 8, 52, 30) action:@selector(toggleEdit)];
+        overlay.menu = [overlay button:@"KBM" frame:CGRectMake(70, 70, 64, 40) action:@selector(toggleEdit)];
         [overlay addSubview:overlay.menu];
 
         Method send = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
