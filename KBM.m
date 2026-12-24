@@ -34,6 +34,11 @@ static const struct { int key; uint64_t btn; } MAP[] = {
 
 static PadSetFn pads[4];
 static int padCount;
+static uint64_t (*samples[4])(void);   // oyunun girisi kac kez okudugu
+static uint64_t lastSamples[4];
+static int lastKey;
+static uint64_t sentButtons;
+static int32_t sentAxes[4];
 static BOOL held[256], tapped[256];  // tapped: bir kareden kisa basislar kaybolmasin
 static BOOL locked;
 static float moveX, moveY, prevX, prevY, stickX, stickY;
@@ -58,16 +63,18 @@ static void findEngine(void) {
         void *h = dlopen(name, RTLD_NOLOAD | RTLD_LAZY);
         if (!h) continue;
         PadSetFn f = (PadSetFn)dlsym(h, "dm_pad_set");
+        void *count = dlsym(h, "dm_input_samples");
         dlclose(h);
         BOOL known = NO;
         for (int j = 0; j < padCount; j++) known |= pads[j] == f;
-        if (f && !known && padCount < 4) pads[padCount++] = f;
+        if (f && !known && padCount < 4) { samples[padCount] = (uint64_t (*)(void))count; pads[padCount++] = f; }
     }
 }
 
 static void setKey(int key, BOOL down) {
     if (key < 0 || key > 255) return;
     held[key] = down;
+    if (down) lastKey = key;
     if (down) tapped[key] = YES;
 }
 
@@ -134,6 +141,7 @@ static void pushPad(void) {
         for (int i = 0; i < padCount; i++) pads[i](buttons, lx, ly, rx, ry);
         oldButtons = buttons; old[0] = lx; old[1] = ly; old[2] = rx; old[3] = ry;
     }
+    sentButtons = buttons; sentAxes[0] = lx; sentAxes[1] = ly; sentAxes[2] = rx; sentAxes[3] = ry;
     memset(tapped, 0, sizeof tapped);
 }
 
@@ -150,11 +158,19 @@ static void showStatus(void) {
     }
     if (label.superview != w) [w addSubview:label];
     [w bringSubviewToFront:label];
-    label.frame = CGRectMake(w.bounds.size.width / 2 - 150, 4, 300, 18);
-    label.text = [NSString stringWithFormat:@"KBM %@ | klavye %@ fare %@ | %@ %.1f",
-        padCount ? @"motor OK" : @"motor bekleniyor",
+    label.numberOfLines = 2;
+    label.frame = CGRectMake(w.bounds.size.width / 2 - 200, 4, 400, 32);
+    int reading = 0;  // oyunun gercekten okudugu kopya sayisi
+    for (int i = 0; i < padCount; i++) if (samples[i]) {
+        uint64_t n = samples[i]();
+        if (lastSamples[i] && n != lastSamples[i]) reading++;
+        lastSamples[i] = n;
+    }
+    label.text = [NSString stringWithFormat:@"KBM2 motor %d okunan %d | klavye %@ fare %@ | %@ %.1f\ntus %d | btn %llu L %d,%d R %d,%d",
+        padCount, reading,
         GCKeyboard.coalescedKeyboard ? @"var" : @"YOK", GCMouse.mice.count ? @"var" : @"YOK",
-        locked ? @"KILITLI" : @"Alt: fare", sens];
+        locked ? @"KILITLI" : @"Alt: fare", sens,
+        lastKey, sentButtons, sentAxes[0], sentAxes[1], sentAxes[2], sentAxes[3]];
     label.alpha = locked ? .35 : .85;
 }
 
@@ -163,7 +179,7 @@ static void showStatus(void) {
 + (void)tick {
     static int frame;
     if (frame++ % 30 == 0) {
-        if (!padCount) findEngine();
+        if (frame % 120 == 1) findEngine();  // sonradan yuklenen kopyayi da bul
         attach();
         showStatus();
     }
