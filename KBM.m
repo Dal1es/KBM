@@ -409,9 +409,22 @@ static void lookTick(void) {
     if (hypot(look.x - c.x, look.y - c.y) > 130) fingerUp(@"look"); // merkeze don
 }
 
+static GCKeyboardValueChangedHandler gameKeys, ourKeys; // oyunun kendi klavye isleyicisi
+
 static void attach(void) {
-    GCKeyboard.coalescedKeyboard.keyboardInput.keyChangedHandler =
-        ^(GCKeyboardInput *k, GCControllerButtonInput *b, GCKeyCode code, BOOL down) { input((int)code, down); };
+    GCKeyboardInput *kb = GCKeyboard.coalescedKeyboard.keyboardInput;
+    if (!ourKeys) ourKeys = ^(GCKeyboardInput *k, GCControllerButtonInput *b, GCKeyCode code, BOOL down) {
+        // gamepad modunda oyun klavyeyi kendisi okuyorsa tuslari ona birak
+        static BOOL inside; // oyun bizim isleyiciyi zincirlediyse sonsuz donguye girme
+        if (inside) return;
+        if (padMode && gameKeys && !editing && code != KeyToggle && code != KeyEdit) {
+            inside = YES; gameKeys(k, b, code, down); inside = NO;
+        } else input((int)code, down);
+    };
+    if (kb && kb.keyChangedHandler != ourKeys) {
+        gameKeys = kb.keyChangedHandler;
+        kb.keyChangedHandler = ourKeys;
+    }
     for (GCMouse *m in GCMouse.mice) {
         m.mouseInput.mouseMovedHandler = ^(GCMouseInput *i, float dx, float dy) { mouseMoved(dx, dy); };
         m.mouseInput.leftButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL d) { input(MouseLeft, d); };
@@ -435,7 +448,7 @@ static void attach(void) {
     padTick();
     // emulator klavye baglantisini ezerse geri al
     static int frames;
-    if (padMode && ++frames % 60 == 0) attach();
+    if (++frames % 60 == 0) attach(); // iki modda da: yoksa sol Alt calismaz
     flush();
 }
 @end
@@ -448,58 +461,70 @@ static void newSend(id self, SEL cmd, UIEvent *e) {
 }
 static BOOL newPrefersLocked(id self, SEL cmd) { return locked; }
 
+// tani: eklenti yuklendiyse uyari goster; pencere hazir degilse tekrar dene
+static void hello(BOOL ok, int tries) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        UIViewController *top = gameWindow().rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) { if (tries < 20) hello(ok, tries + 1); return; }
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"KBM yuklendi"
+            message:ok ? @"Eklenti calisiyor." : @"Dokunus fonksiyonlari bulunamadi."
+            preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"Tamam" style:UIAlertActionStyleDefault handler:nil]];
+        [top presentViewController:a animated:YES completion:nil];
+    });
+}
+
+static void setup(void) {
+    static BOOL done;
+    if (done) return;
+    done = YES;
+    void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    mkHand = (HandFn)dlsym(io, "IOHIDEventCreateDigitizerEvent");
+    mkFinger = (FingerFn)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
+    setInt = (SetIntFn)dlsym(io, "IOHIDEventSetIntegerValue");
+    appendEv = (AppendFn)dlsym(io, "IOHIDEventAppendEvent");
+    BOOL ok = mkHand && mkFinger && setInt && appendEv;
+    hello(ok, 0);
+    if (!ok) return;
+
+    fingers = [NSMutableDictionary dictionary];
+    load();
+    padMode = [NSUserDefaults.standardUserDefaults boolForKey:@"KBMPad"];
+    Method list = class_getClassMethod(GCController.class, @selector(controllers));
+    origControllers = (void *)method_setImplementation(list, (IMP)newControllers);
+    Method cur = class_getClassMethod(GCController.class, @selector(current));
+    if (cur) origCurrent = (void *)method_setImplementation(cur, (IMP)newCurrent);
+    overlay = [[Overlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    overlay.menu = [overlay button:@"KBM" frame:CGRectMake(70, 70, 64, 40) action:@selector(toggleEdit)];
+    [overlay addSubview:overlay.menu];
+
+    Method send = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
+    origSend = (void *)method_setImplementation(send, (IMP)newSend);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        Class c = gameWindow().rootViewController.class;
+        if (c) class_replaceMethod(c, @selector(prefersPointerLocked), (IMP)newPrefersLocked, "B@:");
+        attach();
+        if (padMode) padConnect();
+    });
+    for (NSString *n in @[GCKeyboardDidConnectNotification, GCMouseDidConnectNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *x) { attach(); }];
+
+    // uygulama arka plana gidince veya fare cikinca tuslar takili kalmasin
+    for (NSString *n in @[UIApplicationWillResignActiveNotification, GCMouseDidDisconnectNotification,
+                          GCKeyboardDidDisconnectNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *x) { setLocked(NO); flush(); }];
+
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:KBMLoop.class selector:@selector(tick)];
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
 __attribute__((constructor)) static void start(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidFinishLaunchingNotification
-        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-        void *io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
-        mkHand = (HandFn)dlsym(io, "IOHIDEventCreateDigitizerEvent");
-        mkFinger = (FingerFn)dlsym(io, "IOHIDEventCreateDigitizerFingerEvent");
-        setInt = (SetIntFn)dlsym(io, "IOHIDEventSetIntegerValue");
-        appendEv = (AppendFn)dlsym(io, "IOHIDEventAppendEvent");
-        BOOL ok = mkHand && mkFinger && setInt && appendEv;
-        // tani: eklenti yuklendiyse 3 sn sonra uyari goster
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            UIViewController *top = gameWindow().rootViewController;
-            while (top.presentedViewController) top = top.presentedViewController;
-            UIAlertController *a = [UIAlertController alertControllerWithTitle:@"KBM yuklendi"
-                message:ok ? @"Eklenti calisiyor." : @"Dokunus fonksiyonlari bulunamadi."
-                preferredStyle:UIAlertControllerStyleAlert];
-            [a addAction:[UIAlertAction actionWithTitle:@"Tamam" style:UIAlertActionStyleDefault handler:nil]];
-            [top presentViewController:a animated:YES completion:nil];
-        });
-        if (!ok) return;
-
-        fingers = [NSMutableDictionary dictionary];
-        load();
-        padMode = [NSUserDefaults.standardUserDefaults boolForKey:@"KBMPad"];
-        Method list = class_getClassMethod(GCController.class, @selector(controllers));
-        origControllers = (void *)method_setImplementation(list, (IMP)newControllers);
-        Method cur = class_getClassMethod(GCController.class, @selector(current));
-        if (cur) origCurrent = (void *)method_setImplementation(cur, (IMP)newCurrent);
-        overlay = [[Overlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        overlay.menu = [overlay button:@"KBM" frame:CGRectMake(70, 70, 64, 40) action:@selector(toggleEdit)];
-        [overlay addSubview:overlay.menu];
-
-        Method send = class_getInstanceMethod(UIApplication.class, @selector(sendEvent:));
-        origSend = (void *)method_setImplementation(send, (IMP)newSend);
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            Class c = gameWindow().rootViewController.class;
-            if (c) class_replaceMethod(c, @selector(prefersPointerLocked), (IMP)newPrefersLocked, "B@:");
-            attach();
-            if (padMode) padConnect();
-        });
-        for (NSString *n in @[GCKeyboardDidConnectNotification, GCMouseDidConnectNotification])
-            [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
-                usingBlock:^(NSNotification *x) { attach(); }];
-
-        // uygulama arka plana gidince veya fare cikinca tuslar takili kalmasin
-        for (NSString *n in @[UIApplicationWillResignActiveNotification, GCMouseDidDisconnectNotification,
-                              GCKeyboardDidDisconnectNotification])
-            [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue
-                usingBlock:^(NSNotification *x) { setLocked(NO); flush(); }];
-
-        CADisplayLink *link = [CADisplayLink displayLinkWithTarget:KBMLoop.class selector:@selector(tick)];
-        [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
-    }];
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { setup(); }];
+    // bildirim kacirildiysa (eklenti gec yuklendiyse) yine de basla
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ setup(); });
 }
