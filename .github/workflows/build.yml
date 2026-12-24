@@ -1,18 +1,61 @@
-name: KBM dylib
+
+name: KBM 2.2 Build
+
 on:
-  push:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-15
+
     steps:
-      - uses: actions/checkout@v4
-      - name: Derle
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check source
         run: |
-          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
-            -dynamiclib -fobjc-arc KBM.m -o KBM.dylib \
-            -framework Foundation -framework UIKit -framework GameController -framework QuartzCore
-      - uses: actions/upload-artifact@v4
+          if [ ! -f KBM.m ]; then
+            echo "ERROR: KBM.m not found!"
+            find . -maxdepth 3 -type f
+            exit 1
+          fi
+
+      - name: Build KBM
+        run: |
+          set -e
+
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -O2 \
+            -Wall \
+            -Wextra \
+            KBM.m \
+            -framework Foundation \
+            -framework UIKit \
+            -framework GameController \
+            -framework QuartzCore \
+            -framework CoreGraphics \
+            -o KBM.dylib
+
+      - name: Verify output
+        run: |
+          set -e
+          test -f KBM.dylib
+          file KBM.dylib
+          xcrun lipo -info KBM.dylib
+
+      - name: Upload KBM
+        uses: actions/upload-artifact@v4
         with:
-          name: KBM
+          name: KBM-2.2-iOS-arm64
           path: KBM.dylib
+          if-no-files-found: error
