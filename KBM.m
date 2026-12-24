@@ -45,7 +45,6 @@ static NSUInteger gPadFunctionCount = 0;
 
 static BOOL gHeld[256];
 static BOOL gLocked = NO;
-static BOOL gEditing = NO;
 
 static float gMouseDeltaX = 0.0f;
 static float gMouseDeltaY = 0.0f;
@@ -53,12 +52,11 @@ static float gRightX = 0.0f;
 static float gRightY = 0.0f;
 
 static double gSensitivity = 1.8;
-static int gLastKey = 0;
 
-static NSMutableArray<NSMutableDictionary *> *gBindings;
-static CADisplayLink *gDisplayLink;
-static UIWindow *gOverlayWindow;
-static UILabel *gStatusLabel;
+static NSMutableArray<NSMutableDictionary *> *gBindings = nil;
+static CADisplayLink *gDisplayLink = nil;
+static UIWindow *gOverlayWindow = nil;
+static UILabel *gStatusLabel = nil;
 
 #pragma mark - Forward Declarations
 
@@ -68,12 +66,15 @@ static void KBMLoadSettings(void);
 static void KBMSaveSettings(void);
 static void KBMShowStatus(NSString *text);
 static UIWindow *KBMGameWindow(void);
+static void KBMHandleKey(int keyCode, BOOL pressed);
+static void KBMAttachDevices(void);
+static void KBMCreateOverlay(void);
 
-#pragma mark - Helper
+#pragma mark - Helpers
 
 static UIWindow *KBMGameWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         UIWindowScene *ws = (UIWindowScene *)scene;
         for (UIWindow *w in ws.windows) {
             if (w.isKeyWindow) return w;
@@ -96,10 +97,10 @@ static uint64_t KBMButtonForKey(int key) {
         case 225: return SW_LS;     // Left Shift
         case 40:  return SW_PLUS;   // Enter
         case 43:  return SW_MINUS;  // Tab
-        case 82:  return SW_DUP;
-        case 81:  return SW_DDOWN;
-        case 80:  return SW_DLEFT;
-        case 79:  return SW_DRIGHT;
+        case 82:  return SW_DUP;    // Up Arrow
+        case 81:  return SW_DDOWN;  // Down Arrow
+        case 80:  return SW_DLEFT;  // Left Arrow
+        case 79:  return SW_DRIGHT; // Right Arrow
         default:  return 0;
     }
 }
@@ -111,19 +112,20 @@ static NSString *KBMKeyName(int key) {
     if (key == KBM_MOUSE_MIDDLE) return @"Orta Tık";
     if (key >= 4 && key <= 29) return [NSString stringWithFormat:@"%c", 'A' + (key - 4)];
     if (key >= 30 && key <= 38) return [NSString stringWithFormat:@"%d", key - 29];
-    
+
     NSDictionary *names = @{
         @39: @"0", @40: @"Enter", @43: @"Tab",
-        @44: @"Space", @225: @"Shift", @57: @"Caps"
+        @44: @"Space", @225: @"Shift"
     };
     return names[@(key)] ?: [NSString stringWithFormat:@"#%d", key];
 }
 
-#pragma mark - Engine
+#pragma mark - Engine Discovery
 
 static void KBMFindEngine(void) {
     gPadFunctionCount = 0;
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name) continue;
         if (strncmp(name, "/System/", 8) == 0 || strncmp(name, "/usr/", 5) == 0) continue;
@@ -133,13 +135,18 @@ static void KBMFindEngine(void) {
 
         KBMPadSetFn fn = (KBMPadSetFn)dlsym(handle, "dm_pad_set");
         dlclose(handle);
-        
+
         if (fn && gPadFunctionCount < 4) {
             BOOL exists = NO;
             for (NSUInteger j = 0; j < gPadFunctionCount; j++) {
-                if (gPadFunctions[j] == fn) { exists = YES; break; }
+                if (gPadFunctions[j] == fn) {
+                    exists = YES;
+                    break;
+                }
             }
-            if (!exists) gPadFunctions[gPadFunctionCount++] = fn;
+            if (!exists) {
+                gPadFunctions[gPadFunctionCount++] = fn;
+            }
         }
     }
 }
@@ -147,7 +154,12 @@ static void KBMFindEngine(void) {
 #pragma mark - Settings
 
 static NSMutableDictionary *KBMMakeBinding(NSString *type, int key, double x, double y) {
-    return [@{@"type": type, @"key": @(key), @"x": @(x), @"y": @(y)} mutableCopy];
+    return [@{
+        @"type": type,
+        @"key": @(key),
+        @"x": @(x),
+        @"y": @(y)
+    } mutableCopy];
 }
 
 static void KBMSaveSettings(void) {
@@ -163,7 +175,7 @@ static void KBMLoadSettings(void) {
     gBindings = [NSMutableArray array];
 
     for (id obj in saved) {
-        if (![obj isKindOfClass:NSDictionary.class]) continue;
+        if (![obj isKindOfClass:[NSDictionary class]]) continue;
         NSMutableDictionary *b = [obj mutableCopy];
         if (!b[@"x"]) b[@"x"] = @0.5;
         if (!b[@"y"]) b[@"y"] = @0.5;
@@ -183,10 +195,12 @@ static void KBMLoadSettings(void) {
     }
 
     double sens = [[NSUserDefaults standardUserDefaults] doubleForKey:@"KBMSens"];
-    if (sens > 0.1) gSensitivity = MIN(6.0, MAX(0.3, sens));
+    if (sens > 0.1) {
+        gSensitivity = MIN(6.0, MAX(0.3, sens));
+    }
 }
 
-#pragma mark - Input Logic
+#pragma mark - Core Input Logic
 
 static void KBMPushPad(void) {
     if (gPadFunctionCount == 0 || gLocked) return;
@@ -202,44 +216,128 @@ static void KBMPushPad(void) {
     }
 
     // Left Stick (WASD)
-    float stickX = 0, stickY = 0;
-    if (gHeld[26]) stickX -= 1.0f; // A
-    if (gHeld[22]) stickX += 1.0f; // D
+    float stickX = 0.0f, stickY = 0.0f;
     if (gHeld[4])  stickY += 1.0f; // W
     if (gHeld[16]) stickY -= 1.0f; // S
+    if (gHeld[26]) stickX -= 1.0f; // A
+    if (gHeld[22]) stickX += 1.0f; // D
 
-    // Normalize diagonal
-    float len = sqrtf(stickX*stickX + stickY*stickY);
+    float len = sqrtf(stickX * stickX + stickY * stickY);
     if (len > 1.0f) {
         stickX /= len;
         stickY /= len;
     }
 
-    lx = (int32_t)(stickX * 32767);
-    ly = (int32_t)(stickY * 32767);
+    lx = (int32_t)(stickX * 32767.0f);
+    ly = (int32_t)(stickY * 32767.0f);
 
-    // Right Stick (Mouse)
-    gRightX += gMouseDeltaX * gSensitivity * 0.35f;
-    gRightY += gMouseDeltaY * gSensitivity * 0.35f;
+    // Right Stick (Mouse Look)
+    gRightX += gMouseDeltaX * (float)gSensitivity * 0.35f;
+    gRightY += gMouseDeltaY * (float)gSensitivity * 0.35f;
 
     // Decay
     gRightX *= 0.78f;
     gRightY *= 0.78f;
 
-    gMouseDeltaX = 0;
-    gMouseDeltaY = 0;
+    gMouseDeltaX = 0.0f;
+    gMouseDeltaY = 0.0f;
 
-    rx = (int32_t)(fmaxf(-32767, fminf(32767, gRightX * 1200)));
-    ry = (int32_t)(fmaxf(-32767, fminf(32767, gRightY * 1200)));
+    rx = (int32_t)fmaxf(-32767.0f, fminf(32767.0f, gRightX * 1200.0f));
+    ry = (int32_t)fmaxf(-32767.0f, fminf(32767.0f, gRightY * 1200.0f));
 
     for (NSUInteger i = 0; i < gPadFunctionCount; i++) {
         gPadFunctions[i](buttons, lx, ly, rx, ry);
     }
 }
 
+static void KBMHandleKey(int keyCode, BOOL pressed) {
+    if (keyCode < 0 || keyCode >= 256) return;
+
+    // F8 = Lock / Unlock
+    if (keyCode == 65 && pressed) { // F8
+        gLocked = !gLocked;
+        KBMShowStatus(gLocked ? @"KBM Kilitli 🔒" : @"KBM Aktif ✅");
+        return;
+    }
+
+    gHeld[keyCode] = pressed;
+}
+
+#pragma mark - Device Attachment
+
+static void KBMAttachDevices(void) {
+    if (@available(iOS 14.0, *)) {
+        // Keyboard
+        GCKeyboard *keyboard = GCKeyboard.coalescedKeyboard;
+        if (keyboard && keyboard.keyboardInput) {
+            keyboard.keyboardInput.keyChangedHandler = ^(GCKeyboardInput * _Nonnull keyboardInput,
+                                                         GCControllerButtonInput * _Nonnull key,
+                                                         GCKeyCode keyCode,
+                                                         BOOL pressed) {
+                KBMHandleKey((int)keyCode, pressed);
+            };
+        }
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:GCKeyboardDidConnectNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            GCKeyboard *kb = note.object;
+            if (kb.keyboardInput) {
+                kb.keyboardInput.keyChangedHandler = ^(GCKeyboardInput * _Nonnull keyboardInput,
+                                                       GCControllerButtonInput * _Nonnull key,
+                                                       GCKeyCode keyCode,
+                                                       BOOL pressed) {
+                    KBMHandleKey((int)keyCode, pressed);
+                };
+            }
+        }];
+
+        // Mouse
+        void (^setupMouse)(GCMouse *) = ^(GCMouse *mouse) {
+            if (!mouse.mouseInput) return;
+
+            mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput * _Nonnull mouseInput, float deltaX, float deltaY) {
+                if (!gLocked) {
+                    gMouseDeltaX += deltaX;
+                    gMouseDeltaY -= deltaY;
+                }
+            };
+
+            mouse.mouseInput.leftButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                KBMHandleKey(KBM_MOUSE_LEFT, pressed);
+            };
+
+            if (mouse.mouseInput.rightButton) {
+                mouse.mouseInput.rightButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                    KBMHandleKey(KBM_MOUSE_RIGHT, pressed);
+                };
+            }
+
+            if (mouse.mouseInput.middleButton) {
+                mouse.mouseInput.middleButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
+                    KBMHandleKey(KBM_MOUSE_MIDDLE, pressed);
+                };
+            }
+        };
+
+        for (GCMouse *mouse in GCMouse.mice) {
+            setupMouse(mouse);
+        }
+
+        [[NSNotificationCenter defaultCenter] addObserverForName:GCMouseDidConnectNotification
+                                                          object:nil
+                                                           queue:nil
+                                                      usingBlock:^(NSNotification * _Nonnull note) {
+            setupMouse(note.object);
+        }];
+    }
+}
+
 #pragma mark - Overlay
 
 @interface KBMOverlayView : UIView
+- (void)rebuild;
 @end
 
 @implementation KBMOverlayView
@@ -248,24 +346,26 @@ static void KBMPushPad(void) {
     self = [super initWithFrame:frame];
     if (self) {
         self.backgroundColor = [UIColor clearColor];
-        self.userInteractionEnabled = YES;
+        self.userInteractionEnabled = NO;
     }
     return self;
 }
 
 - (void)rebuild {
-    for (UIView *v in self.subviews) [v removeFromSuperview];
+    for (UIView *v in self.subviews) {
+        [v removeFromSuperview];
+    }
 
     for (NSDictionary *b in gBindings) {
         NSString *type = b[@"type"];
-        CGPoint pos = CGPointMake([b[@"x"] doubleValue] * self.bounds.size.width,
-                                  [b[@"y"] doubleValue] * self.bounds.size.height);
+        CGFloat x = [b[@"x"] doubleValue] * self.bounds.size.width;
+        CGFloat y = [b[@"y"] doubleValue] * self.bounds.size.height;
 
-        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 70, 28)];
-        label.center = pos;
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 72, 26)];
+        label.center = CGPointMake(x, y);
         label.textAlignment = NSTextAlignmentCenter;
         label.font = [UIFont boldSystemFontOfSize:11];
-        label.textColor = UIColor.whiteColor;
+        label.textColor = [UIColor whiteColor];
         label.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
         label.layer.cornerRadius = 6;
         label.clipsToBounds = YES;
@@ -284,32 +384,31 @@ static void KBMPushPad(void) {
 
 @end
 
-static KBMOverlayView *gOverlayView;
+static KBMOverlayView *gOverlayView = nil;
 
 static void KBMCreateOverlay(void) {
     UIWindow *gameWin = KBMGameWindow();
     if (!gameWin) return;
-
     if (gOverlayWindow) return;
 
     gOverlayWindow = [[UIWindow alloc] initWithFrame:gameWin.bounds];
     gOverlayWindow.windowLevel = UIWindowLevelAlert + 1;
     gOverlayWindow.backgroundColor = [UIColor clearColor];
+    gOverlayWindow.userInteractionEnabled = NO;
     gOverlayWindow.hidden = NO;
-    gOverlayWindow.userInteractionEnabled = YES;
 
     gOverlayView = [[KBMOverlayView alloc] initWithFrame:gOverlayWindow.bounds];
     [gOverlayWindow addSubview:gOverlayView];
     [gOverlayView rebuild];
 
-    // Status label
-    gStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 50, 280, 30)];
+    gStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 48, 260, 28)];
     gStatusLabel.font = [UIFont boldSystemFontOfSize:13];
-    gStatusLabel.textColor = UIColor.greenColor;
-    gStatusLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.6];
+    gStatusLabel.textColor = [UIColor colorWithRed:0.3 green:1.0 blue:0.4 alpha:1.0];
+    gStatusLabel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
     gStatusLabel.textAlignment = NSTextAlignmentCenter;
     gStatusLabel.layer.cornerRadius = 6;
     gStatusLabel.clipsToBounds = YES;
+    gStatusLabel.alpha = 0.0;
     [gOverlayWindow addSubview:gStatusLabel];
 }
 
@@ -317,95 +416,14 @@ static void KBMShowStatus(NSString *text) {
     if (!gStatusLabel) return;
     gStatusLabel.text = text;
     gStatusLabel.alpha = 1.0;
-    [UIView animateWithDuration:0.3 delay:1.8 options:0 animations:^{
+
+    [UIView animateWithDuration:0.25 delay:1.6 options:UIViewAnimationOptionCurveEaseOut animations:^{
         gStatusLabel.alpha = 0.0;
     } completion:nil];
 }
 
-#pragma mark - Device Handling
+#pragma mark - Runner
 
-static void KBMHandleKey(int keyCode, BOOL pressed) {
-    if (keyCode < 0 || keyCode >= 256) return;
-    
-    // F8 = Lock/Unlock
-    if (keyCode == 65 && pressed) { // F8
-        gLocked = !gLocked;
-        KBMShowStatus(gLocked ? @"KBM Kilitli" : @"KBM Aktif");
-        return;
-    }
-
-    gHeld[keyCode] = pressed;
-    if (pressed) gLastKey = keyCode;
-}
-
-static void KBMAttachDevices(void) {
-    // Keyboard
-    if (@available(iOS 14.0, *)) {
-        for (GCKeyboard *kb in GCKeyboard.coalescedKeyboards) {
-            kb.keyChangedHandler = ^(GCKeyboard *keyboard, GCControllerButtonInput *key, GCKeyCode keyCode, BOOL pressed) {
-                KBMHandleKey((int)keyCode, pressed);
-            };
-        }
-    }
-
-    // Mouse
-    if (@available(iOS 14.0, *)) {
-        for (GCMouse *mouse in GCMouse.mice) {
-            mouse.mouseInput.mouseMovedHandler = ^(GCMouseInput *mouse, float deltaX, float deltaY) {
-                if (!gLocked) {
-                    gMouseDeltaX += deltaX;
-                    gMouseDeltaY -= deltaY; // invert Y
-                }
-            };
-
-            mouse.mouseInput.leftButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
-                KBMHandleKey(KBM_MOUSE_LEFT, pressed);
-            };
-            mouse.mouseInput.rightButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
-                KBMHandleKey(KBM_MOUSE_RIGHT, pressed);
-            };
-            if (mouse.mouseInput.middleButton) {
-                mouse.mouseInput.middleButton.valueChangedHandler = ^(GCControllerButtonInput *button, float value, BOOL pressed) {
-                    KBMHandleKey(KBM_MOUSE_MIDDLE, pressed);
-                };
-            }
-        }
-    }
-}
-
-#pragma mark - Init
-
-__attribute__((constructor))
-static void KBMInit(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        KBMLoadSettings();
-        KBMFindEngine();
-        KBMAttachDevices();
-        KBMCreateOverlay();
-
-        gDisplayLink = [CADisplayLink displayLinkWithTarget:[NSBlockOperation blockOperationWithBlock:^{
-            KBMPushPad();
-        }] selector:@selector(main)];
-        
-        // Daha temiz display link
-        gDisplayLink = [CADisplayLink displayLinkWithTarget:(id)CFBridgingRelease(CFBridgingRetain(^ {
-            KBMPushPad();
-        })) selector:@selector(invoke)];
-        
-        // En temiz yol:
-        static id target;
-        target = [NSObject new];
-        gDisplayLink = [CADisplayLink displayLinkWithTarget:target selector:@selector(description)]; // placeholder
-        
-        // Gerçek kullanım için:
-        gDisplayLink = [CADisplayLink displayLinkWithTarget:[NSClassFromString(@"KBMRunner") new] selector:@selector(tick)];
-        [gDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-
-        KBMShowStatus([NSString stringWithFormat:@"KBM Hazır • %lu engine", (unsigned long)gPadFunctionCount]);
-    });
-}
-
-// Basit runner sınıfı
 @interface KBMRunner : NSObject
 - (void)tick;
 @end
@@ -415,3 +433,31 @@ static void KBMInit(void) {
     KBMPushPad();
 }
 @end
+
+static KBMRunner *gRunner = nil;
+
+#pragma mark - Initialization
+
+__attribute__((constructor))
+static void KBMInit(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        memset(gHeld, 0, sizeof(gHeld));
+
+        KBMLoadSettings();
+        KBMFindEngine();
+        KBMAttachDevices();
+        KBMCreateOverlay();
+
+        gRunner = [KBMRunner new];
+        gDisplayLink = [CADisplayLink displayLinkWithTarget:gRunner selector:@selector(tick)];
+        if (@available(iOS 15.0, *)) {
+            gDisplayLink.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+        } else {
+            gDisplayLink.preferredFramesPerSecond = 120;
+        }
+        [gDisplayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+
+        NSString *msg = [NSString stringWithFormat:@"KBM Hazır • %lu engine", (unsigned long)gPadFunctionCount];
+        KBMShowStatus(msg);
+    });
+}
