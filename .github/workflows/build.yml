@@ -1,1 +1,18 @@
-
+name: KBM dylib
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Derle
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 \
+            -dynamiclib -fobjc-arc KBM.m -o KBM.dylib \
+            -framework Foundation -framework UIKit -framework GameController -framework QuartzCore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KBM
+          path: KBM.dylib
